@@ -7,6 +7,7 @@ use crate::serialization::{DecodedJwtPartClaims, b64_encode_part};
 use crate::validation::validate;
 use crate::{DecodingKey, EncodingKey, Header, TokenData, Validation};
 
+pub use crate::decoding::CompactJws;
 use crate::decoding::verify_signature_body;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -81,4 +82,24 @@ pub fn decode<T: DeserializeOwned>(
     validate(decoded_claims.deserialize()?, validation)?;
 
     Ok(TokenData { header, claims })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CompactJws;
+    use crate::serialization::b64_encode;
+
+    #[test]
+    fn compact_segments_preserve_header_and_payload_whitespace() {
+        let protected = br#"{ "alg" : "ML-DSA-65" }"#;
+        let payload = b" \n { \"message\": \"signed\" } \r\n";
+        let signature = [0x5a, 0x42];
+        let token = [b64_encode(protected), b64_encode(payload), b64_encode(signature)].join(".");
+        let parts = CompactJws::parse(token.as_bytes()).unwrap();
+        assert_eq!(parts.decode_protected().unwrap(), protected);
+        assert_eq!(parts.decode_payload().unwrap(), payload);
+        assert_eq!(parts.decode_signature().unwrap(), signature);
+        assert!(CompactJws::parse(b"segment.segment").is_err());
+        assert!(CompactJws::parse(b"extra.segment.segment.segment").is_err());
+    }
 }
