@@ -44,6 +44,41 @@ macro_rules! expect_two {
     }};
 }
 
+/// Borrowed compact JWS segments. Parsing segments does not authenticate them.
+pub struct CompactJws<'a> {
+    protected: &'a [u8],
+    payload: &'a [u8],
+    signature: &'a [u8],
+    signing_input: &'a [u8],
+}
+
+impl<'a> CompactJws<'a> {
+    /// Split a compact JWS into its original base64url segments.
+    pub fn parse(token: &'a [u8]) -> Result<Self> {
+        let (signature, signing_input) = expect_two!(token.rsplitn(2, |b| *b == b'.'));
+        let (payload, protected) = expect_two!(signing_input.rsplitn(2, |b| *b == b'.'));
+        if protected.contains(&b'.') {
+            return Err(ErrorKind::InvalidToken.into());
+        }
+        Ok(Self { protected, payload, signature, signing_input })
+    }
+
+    /// Decode the original protected header bytes, without interpreting the JSON.
+    pub fn decode_protected(&self) -> Result<Vec<u8>> {
+        b64_decode(self.protected)
+    }
+
+    /// Decode the original payload bytes, without interpreting them.
+    pub fn decode_payload(&self) -> Result<Vec<u8>> {
+        b64_decode(self.payload)
+    }
+
+    /// Decode the original signature bytes, without verifying them.
+    pub fn decode_signature(&self) -> Result<Vec<u8>> {
+        b64_decode(self.signature)
+    }
+}
+
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 /// Different kinds of decoding keys.
 pub enum DecodingKeyKind {
@@ -313,10 +348,8 @@ pub fn decode<T: DeserializeOwned>(
     key: &DecodingKey,
     validation: &Validation,
 ) -> Result<TokenData<T>> {
-    let token = token.as_ref();
-    let (signature, message) = expect_two!(token.rsplitn(2, |b| *b == b'.'));
-    let (payload, header) = expect_two!(message.rsplitn(2, |b| *b == b'.'));
-    let header = Header::from_encoded(header)?;
+    let compact = CompactJws::parse(token.as_ref())?;
+    let header = Header::from_encoded(compact.protected)?;
 
     if !validation.algorithms.contains(&header.alg) {
         return Err(new_error(ErrorKind::InvalidAlgorithm));
@@ -324,9 +357,15 @@ pub fn decode<T: DeserializeOwned>(
 
     let verifying_provider = (CryptoProvider::get_default().verifier_factory)(&header.alg, key)?;
 
-    verify_signature_body(message, signature, &header, validation, verifying_provider)?;
+    verify_signature_body(
+        compact.signing_input,
+        compact.signature,
+        &header,
+        validation,
+        verifying_provider,
+    )?;
 
-    let decoded_claims = DecodedJwtPartClaims::from_jwt_part_claims(payload)?;
+    let decoded_claims = DecodedJwtPartClaims::from_jwt_part_claims(compact.payload)?;
     let claims = decoded_claims.deserialize()?;
     validate(decoded_claims.deserialize()?, validation)?;
 
@@ -337,13 +376,9 @@ pub fn decode<T: DeserializeOwned>(
 ///
 /// DANGER: This performs zero validation on the JWT
 pub fn insecure_decode<T: DeserializeOwned>(token: impl AsRef<[u8]>) -> Result<TokenData<T>> {
-    let token = token.as_ref();
-
-    let (_, message) = expect_two!(token.rsplitn(2, |b| *b == b'.'));
-    let (payload, header) = expect_two!(message.rsplitn(2, |b| *b == b'.'));
-
-    let header = Header::from_encoded_unchecked(header)?;
-    let claims = DecodedJwtPartClaims::from_jwt_part_claims(payload)?.deserialize()?;
+    let compact = CompactJws::parse(token.as_ref())?;
+    let header = Header::from_encoded_unchecked(compact.protected)?;
+    let claims = DecodedJwtPartClaims::from_jwt_part_claims(compact.payload)?.deserialize()?;
 
     Ok(TokenData { header, claims })
 }
@@ -352,12 +387,8 @@ pub fn insecure_decode<T: DeserializeOwned>(token: impl AsRef<[u8]>) -> Result<T
 ///
 /// DANGER: This performs zero validation on the JWT
 pub fn insecure_decode_claims<T: DeserializeOwned>(token: impl AsRef<[u8]>) -> Result<T> {
-    let token = token.as_ref();
-
-    let (_, message) = expect_two!(token.rsplitn(2, |b| *b == b'.'));
-    let (payload, _) = expect_two!(message.rsplitn(2, |b| *b == b'.'));
-
-    let claims = DecodedJwtPartClaims::from_jwt_part_claims(payload)?.deserialize()?;
+    let compact = CompactJws::parse(token.as_ref())?;
+    let claims = DecodedJwtPartClaims::from_jwt_part_claims(compact.payload)?.deserialize()?;
 
     Ok(claims)
 }
@@ -373,10 +404,8 @@ pub fn insecure_decode_claims<T: DeserializeOwned>(token: impl AsRef<[u8]>) -> R
 /// let header = decode_header(&token);
 /// ```
 pub fn decode_header(token: impl AsRef<[u8]>) -> Result<Header> {
-    let token = token.as_ref();
-    let (_, message) = expect_two!(token.rsplitn(2, |b| *b == b'.'));
-    let (_, header) = expect_two!(message.rsplitn(2, |b| *b == b'.'));
-    Header::from_encoded_unchecked(header)
+    let compact = CompactJws::parse(token.as_ref())?;
+    Header::from_encoded_unchecked(compact.protected)
 }
 
 pub(crate) fn verify_signature_body(
