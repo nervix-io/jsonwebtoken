@@ -4,10 +4,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::de::DeserializeOwned;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::algorithms::{
-    Algorithm, AlgorithmFamily, ML_DSA_44_PUBLIC_KEY_LEN, ML_DSA_65_PUBLIC_KEY_LEN,
-    ML_DSA_87_PUBLIC_KEY_LEN,
-};
+use crate::algorithms::{Algorithm, AlgorithmFamily};
 use crate::crypto::{CryptoProvider, JwtVerifier};
 use crate::errors::{ErrorKind, Result, new_error};
 use crate::header::Header;
@@ -211,10 +208,10 @@ impl DecodingKey {
 
     /// If you know what you're doing and have the raw ML-DSA public key bytes
     /// (the fixed-size encoding used by RFC 9964), use this.
-    pub fn from_mldsa_der(der: &[u8]) -> Self {
+    pub fn from_mldsa_raw(key: &[u8]) -> Self {
         DecodingKey {
             family: AlgorithmFamily::Mldsa,
-            kind: DecodingKeyKind::SecretOrDer(der.to_vec()),
+            kind: DecodingKeyKind::SecretOrDer(key.to_vec()),
         }
     }
 
@@ -224,10 +221,7 @@ impl DecodingKey {
     pub fn from_mldsa_pem(key: &[u8]) -> Result<Self> {
         let pem_key = PemEncodedKey::new(key)?;
         let content = pem_key.as_mldsa_public_key()?;
-        Ok(DecodingKey {
-            family: AlgorithmFamily::Mldsa,
-            kind: DecodingKeyKind::SecretOrDer(content.to_vec()),
-        })
+        Ok(Self::from_mldsa_raw(content))
     }
 
     /// From x part (base64 encoded) of the JWK encoding
@@ -260,11 +254,7 @@ impl DecodingKey {
                 })
             }
             AlgorithmParameters::AlgorithmKeyPair(params) => {
-                // RFC 9964 requires the "alg" parameter for AKP keys, and it is
-                // authoritative for the ML-DSA parameter set. To avoid two
-                // authoritative location for "alg", use the value specified in the
-                // `CommonParameters`. Do not trust the key material without a
-                // matching valid algorithm.
+                // RFC 9964 uses the declared algorithm to select the parameter set.
                 let alg = jwk
                     .common
                     .key_algorithm
@@ -272,27 +262,9 @@ impl DecodingKey {
                 let alg =
                     Algorithm::try_from(alg).map_err(|_| new_error(ErrorKind::InvalidAlgorithm))?;
 
-                if alg.family() != AlgorithmFamily::Mldsa {
-                    return Err(new_error(ErrorKind::InvalidAlgorithm));
-                }
-
-                // The declared parameter set fixes the exact public-key length
-                // (FIPS 204). Reject keys whose `pub` does not match.
-                let decoded = b64_decode(&params.pub_)?;
-                let expected_len = match alg {
-                    Algorithm::MLDSA44 => ML_DSA_44_PUBLIC_KEY_LEN,
-                    Algorithm::MLDSA65 => ML_DSA_65_PUBLIC_KEY_LEN,
-                    Algorithm::MLDSA87 => ML_DSA_87_PUBLIC_KEY_LEN,
-                    // Unreachable: family check above guarantees an ML-DSA alg.
-                    _ => unreachable!(),
-                };
-                if decoded.len() != expected_len {
-                    return Err(new_error(ErrorKind::InvalidKeyFormat));
-                }
-
                 Ok(DecodingKey {
                     family: AlgorithmFamily::Mldsa,
-                    kind: DecodingKeyKind::SecretOrDer(decoded),
+                    kind: DecodingKeyKind::SecretOrDer(params.ml_dsa_public_key(alg)?),
                 })
             }
             AlgorithmParameters::Other(_) => Err(ErrorKind::UnsupportedAlgorithm.into()),

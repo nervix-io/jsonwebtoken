@@ -21,12 +21,12 @@ fn ml_dsa_der_round_trip(alg: Algorithm, privkey: &[u8], pubkey: &[u8]) {
     let signed = sign(b"hello world", &EncodingKey::from_mldsa_der(privkey), alg).unwrap();
 
     let is_valid =
-        verify(&signed, b"hello world", &DecodingKey::from_mldsa_der(pubkey), alg).unwrap();
+        verify(&signed, b"hello world", &DecodingKey::from_mldsa_raw(pubkey), alg).unwrap();
     assert!(is_valid);
 
     // Wrong message must not verify.
     let is_valid =
-        verify(&signed, b"goodbye world", &DecodingKey::from_mldsa_der(pubkey), alg).unwrap();
+        verify(&signed, b"goodbye world", &DecodingKey::from_mldsa_raw(pubkey), alg).unwrap();
     assert!(!is_valid);
 }
 
@@ -185,17 +185,24 @@ fn from_jwk_akp_non_mldsa_alg_fails() {
 #[test]
 #[wasm_bindgen_test]
 fn from_jwk_akp_wrong_param_set_fails() {
-    use jsonwebtoken::jwk::Jwk;
+    use jsonwebtoken::jwk::{AlgorithmParameters, CommonParameters, Jwk, KeyAlgorithm};
 
     // Declares ML-DSA-44 (expects a 1312-byte key) but carries an
     // ML-DSA-87 public key (2592 bytes).
     let pub_raw = include_bytes!("public_ml_dsa_87.raw");
-    let jwk: Jwk = serde_json::from_value(serde_json::json!({
+    let wire = serde_json::json!({
         "kty": "AKP",
         "alg": "ML-DSA-44",
         "pub": b64url(pub_raw),
-    }))
-    .unwrap();
+    });
+    assert!(serde_json::from_value::<Jwk>(wire.clone()).is_err());
 
+    let jwk = Jwk {
+        common: CommonParameters {
+            key_algorithm: Some(KeyAlgorithm::MLDSA44),
+            ..Default::default()
+        },
+        algorithm: serde_json::from_value::<AlgorithmParameters>(wire).unwrap(),
+    };
     assert!(DecodingKey::from_jwk(&jwk).is_err());
 }

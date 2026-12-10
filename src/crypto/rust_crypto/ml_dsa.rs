@@ -2,8 +2,8 @@
 //! ML-DSA family of algorithms (US NIST FIPS 204) using the RustCrypto
 //! [`ml_dsa`] crate.
 //!
-//! Signing uses the deterministic variant with an empty context string, as
-//! required for JOSE per [RFC 9964](https://datatracker.ietf.org/doc/html/rfc9964).
+//! Signing uses pure ML-DSA with an empty context string, as required for JOSE
+//! by [RFC 9964](https://datatracker.ietf.org/doc/html/rfc9964).
 //! Public keys and signatures use the raw fixed-size encodings mandated by
 //! RFC 9964 (i.e. no SPKI/DER wrapping on the verification path).
 
@@ -36,8 +36,6 @@ macro_rules! define_ml_dsa_signer {
 
         impl Signer<Vec<u8>> for $name {
             fn try_sign(&self, msg: &[u8]) -> std::result::Result<Vec<u8>, Error> {
-                // The `Signer` impl uses the deterministic variant with an
-                // empty context, which is what RFC 9964 requires.
                 let signature: Signature<$params> = self.0.sign(msg);
                 Ok(signature.encode().to_vec())
             }
@@ -118,7 +116,7 @@ mod tests {
 
         // Public key -> raw fixed-size encoding for the DecodingKey (RFC 9964).
         let raw_pub = signing_key.verifying_key().encode();
-        let decoding_key = DecodingKey::from_mldsa_der(&raw_pub);
+        let decoding_key = DecodingKey::from_mldsa_raw(&raw_pub);
 
         let msg = b"hello ml-dsa world";
         let sig = sign(msg, &encoding_key, alg).unwrap();
@@ -159,7 +157,7 @@ mod tests {
         // The AKP JWK derived from the public part of the decoding key
         // must be identical.
         let raw_pub = signing_key.verifying_key().encode();
-        let decoding_key = DecodingKey::from_mldsa_der(&raw_pub);
+        let decoding_key = DecodingKey::from_mldsa_raw(&raw_pub);
         let jwk_from_dec = Jwk::from_decoding_key(&decoding_key, Some(alg)).unwrap();
         assert_eq!(jwk.algorithm, jwk_from_dec.algorithm);
 

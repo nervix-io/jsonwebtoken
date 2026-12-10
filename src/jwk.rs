@@ -6,14 +6,13 @@
 use std::collections::BTreeMap;
 use std::{fmt, str::FromStr};
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
-use crate::algorithms::{
-    ML_DSA_44_PUBLIC_KEY_LEN, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_87_PUBLIC_KEY_LEN,
-};
 use crate::crypto::{CryptoProvider, ec_pub_components_from_public_key};
 use crate::errors::{self, Error, ErrorKind, new_error};
-use crate::serialization::b64_encode;
+use crate::serialization::{b64_decode, b64_encode};
 use crate::{Algorithm, AlgorithmFamily, DecodingKey, EncodingKey, decoding::DecodingKeyKind};
 
 /// The intended usage of the public `KeyType`. This enum is serialized `untagged`
@@ -476,32 +475,67 @@ pub struct OtherKeyParameters {
     pub fields: BTreeMap<String, serde_json::Value>,
 }
 
-/// Key type value for an AKP.
-/// This single value enum is a workaround for Rust not supporting associated constants.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, Hash)]
-pub enum AKPKeyType {
-    /// Key type value for an AKP.
-    #[default]
-    AKP,
+fn deserialize_other_key<'de, D>(deserializer: D) -> Result<OtherKeyParameters, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let key = OtherKeyParameters::deserialize(deserializer)?;
+    if key.fields.get("kty").and_then(serde_json::Value::as_str) == Some("AKP") {
+        return Err(de::Error::custom("invalid AKP parameters"));
+    }
+    Ok(key)
 }
 
-/// Parameters for an AKP
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Default, Hash)]
-pub struct AKPKeyParameters {
-    /// Key type value for an AKP
+/// Key type value for an Algorithm Key Pair.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, Hash)]
+pub enum AlgorithmKeyPairType {
+    /// Key type value for an Algorithm Key Pair.
+    #[serde(rename = "AKP")]
+    #[default]
+    AlgorithmKeyPair,
+}
+
+/// Parameters for an Algorithm Key Pair.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize, Default, Hash, ZeroizeOnDrop)]
+pub struct AlgorithmKeyPairParameters {
+    /// Key type value for an Algorithm Key Pair.
     #[serde(rename = "kty")]
-    pub key_type: AKPKeyType,
+    #[zeroize(skip)]
+    pub key_type: AlgorithmKeyPairType,
 
-    /// The "priv" parameter contains the private key.
-    /// It is optional since public JWKs do not carry it.
-    /// Underscore is used since "priv" is a rust keyword.
+    /// The base64url-encoded private key, omitted for a public JWK.
+    /// For ML-DSA this is the 32-byte seed specified by RFC 9964.
     #[serde(rename = "priv", skip_serializing_if = "Option::is_none", default)]
-    pub priv_: Option<String>,
+    pub private_key: Option<String>,
 
-    /// The "pub" parameter contains the public key.
-    /// Underscore is used since "pub" is a rust keyword.
+    /// The base64url-encoded public key.
     #[serde(rename = "pub")]
-    pub pub_: String,
+    #[zeroize(skip)]
+    pub public_key: String,
+}
+
+impl fmt::Debug for AlgorithmKeyPairParameters {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AlgorithmKeyPairParameters")
+            .field("key_type", &self.key_type)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AlgorithmKeyPairParameters {
+    pub(crate) fn ml_dsa_public_key(&self, alg: Algorithm) -> errors::Result<Vec<u8>> {
+        let expected_len =
+            alg.ml_dsa_public_key_len().ok_or_else(|| new_error(ErrorKind::InvalidAlgorithm))?;
+        if base64::encoded_len(expected_len, false) != Some(self.public_key.len()) {
+            return Err(ErrorKind::InvalidKeyFormat.into());
+        }
+
+        let key = b64_decode(&self.public_key)?;
+        if key.len() != expected_len {
+            return Err(ErrorKind::InvalidKeyFormat.into());
+        }
+        Ok(key)
+    }
 }
 
 /// Algorithm specific parameters
@@ -514,7 +548,8 @@ pub enum AlgorithmParameters {
     RSA(RSAKeyParameters),
     OctetKey(OctetKeyParameters),
     OctetKeyPair(OctetKeyPairParameters),
-    AlgorithmKeyPair(AKPKeyParameters),
+    AlgorithmKeyPair(AlgorithmKeyPairParameters),
+    #[serde(deserialize_with = "deserialize_other_key")]
     Other(OtherKeyParameters),
 }
 
@@ -554,8 +589,19 @@ impl<'de> Deserialize<'de> for Jwk {
     {
         let JwkWire { common, algorithm } = JwkWire::deserialize(deserializer)?;
 
-        if let AlgorithmParameters::AlgorithmKeyPair(_) = &algorithm {
-            common.key_algorithm.ok_or_else(|| de::Error::missing_field("alg"))?;
+        if let AlgorithmParameters::AlgorithmKeyPair(params) = &algorithm {
+            let alg = common.key_algorithm.ok_or_else(|| de::Error::missing_field("alg"))?;
+            if let Ok(alg) = Algorithm::try_from(alg)
+                && alg.ml_dsa_public_key_len().is_some()
+            {
+                params.ml_dsa_public_key(alg).map_err(de::Error::custom)?;
+                if let Some(private_key) = &params.private_key {
+                    let mut seed = Zeroizing::new([0u8; 32]);
+                    if URL_SAFE_NO_PAD.decode_slice(private_key, seed.as_mut()) != Ok(seed.len()) {
+                        return Err(de::Error::custom("invalid ML-DSA private seed"));
+                    }
+                }
+            }
         }
 
         Ok(Jwk { common, algorithm })
@@ -641,10 +687,10 @@ impl Jwk {
                         key.as_bytes(), alg
                     )?;
 
-                    AlgorithmParameters::AlgorithmKeyPair(AKPKeyParameters {
-                        key_type: AKPKeyType::AKP,
-                        priv_: None,
-                        pub_: b64_encode(public_key_bytes),
+                    AlgorithmParameters::AlgorithmKeyPair(AlgorithmKeyPairParameters {
+                        key_type: AlgorithmKeyPairType::AlgorithmKeyPair,
+                        private_key: None,
+                        public_key: b64_encode(public_key_bytes),
                     })
                 }
             },
@@ -707,21 +753,18 @@ impl Jwk {
                 }
                 crate::algorithms::AlgorithmFamily::Mldsa => {
                     let alg = alg.ok_or_else(|| new_error(ErrorKind::InvalidAlgorithm))?;
-                    let expected_len = match alg {
-                        Algorithm::MLDSA44 => ML_DSA_44_PUBLIC_KEY_LEN,
-                        Algorithm::MLDSA65 => ML_DSA_65_PUBLIC_KEY_LEN,
-                        Algorithm::MLDSA87 => ML_DSA_87_PUBLIC_KEY_LEN,
-                        _ => return Err(new_error(ErrorKind::InvalidAlgorithm)),
-                    };
+                    let expected_len = alg
+                        .ml_dsa_public_key_len()
+                        .ok_or_else(|| new_error(ErrorKind::InvalidAlgorithm))?;
                     let pub_bytes = key.try_get_as_bytes()?;
                     if pub_bytes.len() != expected_len {
                         return Err(new_error(ErrorKind::InvalidKeyFormat));
                     }
 
-                    AlgorithmParameters::AlgorithmKeyPair(AKPKeyParameters {
-                        key_type: AKPKeyType::AKP,
-                        priv_: None,
-                        pub_: b64_encode(pub_bytes),
+                    AlgorithmParameters::AlgorithmKeyPair(AlgorithmKeyPairParameters {
+                        key_type: AlgorithmKeyPairType::AlgorithmKeyPair,
+                        private_key: None,
+                        public_key: b64_encode(pub_bytes),
                     })
                 }
             },
@@ -776,17 +819,27 @@ impl Jwk {
                 }
             },
             AlgorithmParameters::AlgorithmKeyPair(a) => {
-                let alg = self
+                let alg: Algorithm = self
                     .common
                     .key_algorithm
-                    .ok_or_else(|| new_error(ErrorKind::InvalidKeyFormat))?;
+                    .ok_or_else(|| new_error(ErrorKind::InvalidAlgorithm))?
+                    .try_into()?;
+                a.ml_dsa_public_key(alg)?;
+
                 // Members must appear in lexicographic order: alg, kty, pub.
-                format!(
-                    r#"{{"alg":{},"kty":{},"pub":"{}"}}"#,
-                    serde_json::to_string(&alg).unwrap(),
-                    serde_json::to_string(&a.key_type).unwrap(),
-                    a.pub_,
-                )
+                #[derive(Serialize)]
+                struct ThumbprintInput<'a> {
+                    alg: Algorithm,
+                    kty: AlgorithmKeyPairType,
+                    #[serde(rename = "pub")]
+                    public_key: &'a str,
+                }
+
+                serde_json::to_string(&ThumbprintInput {
+                    alg,
+                    kty: a.key_type,
+                    public_key: &a.public_key,
+                })?
             }
             AlgorithmParameters::Other(_) => return Err(ErrorKind::UnsupportedAlgorithm.into()),
         };
@@ -822,16 +875,18 @@ mod tests {
     use wasm_bindgen_test::wasm_bindgen_test;
 
     use crate::Algorithm;
+    use crate::DecodingKey;
+    #[cfg(feature = "use_pem")]
+    use crate::EncodingKey;
     use crate::algorithms::ML_DSA_44_PUBLIC_KEY_LEN;
     use crate::crypto::CryptoProvider;
     use crate::errors::ErrorKind;
     use crate::jwk::{
-        AKPKeyParameters, AKPKeyType, AlgorithmParameters, CommonParameters, EllipticCurve, Jwk,
-        JwkSet, KeyAlgorithm, OctetKeyPairParameters, OctetKeyPairType, OctetKeyType,
-        RSAKeyParameters, ThumbprintHash,
+        AlgorithmKeyPairParameters, AlgorithmKeyPairType, AlgorithmParameters, CommonParameters,
+        EllipticCurve, Jwk, JwkSet, KeyAlgorithm, OctetKeyPairParameters, OctetKeyPairType,
+        OctetKeyType, RSAKeyParameters, ThumbprintHash,
     };
     use crate::serialization::b64_encode;
-    use crate::{DecodingKey, EncodingKey};
 
     #[test]
     #[wasm_bindgen_test]
@@ -915,10 +970,11 @@ mod tests {
     #[test]
     fn deserialize_public_akp_jwk_without_priv() {
         // A public AKP JWK omits the `priv` member entirely.
+        let public_key = b64_encode(include_bytes!("../tests/ml_dsa/public_ml_dsa_44.raw"));
         let jwk: Jwk = serde_json::from_value(json!({
             "kty": "AKP",
             "alg": "ML-DSA-44",
-            "pub": "abc",
+            "pub": public_key,
         }))
         .expect("Could not deserialize json");
 
@@ -927,11 +983,53 @@ mod tests {
 
         match jwk.algorithm {
             AlgorithmParameters::AlgorithmKeyPair(params) => {
-                assert_eq!(params.key_type, AKPKeyType::AKP);
-                assert_eq!(params.pub_, "abc");
-                assert!(params.priv_.is_none());
+                assert_eq!(params.key_type, AlgorithmKeyPairType::AlgorithmKeyPair);
+                assert_eq!(params.public_key, public_key);
+                assert!(params.private_key.is_none());
             }
             _ => panic!("Expected AlgorithmKeyPair"),
+        }
+    }
+
+    #[test]
+    fn malformed_akp_is_refused_instead_of_becoming_an_unknown_key() {
+        let incomplete = json!({"kty": "AKP", "alg": "ML-DSA-65"});
+        assert!(serde_json::from_value::<AlgorithmParameters>(incomplete.clone()).is_err());
+        assert!(serde_json::from_value::<Jwk>(incomplete).is_err());
+        assert!(
+            serde_json::from_value::<Jwk>(json!({"kty": "AKP", "alg": "ML-DSA-65", "pub": "AQ"}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn akp_debug_redacts_private_key_material() {
+        let private = b64_encode([0x5a; 32]);
+        let public = b64_encode(include_bytes!("../tests/ml_dsa/public_ml_dsa_65.raw"));
+        let key: Jwk = serde_json::from_value(json!({
+            "kty": "AKP",
+            "alg": "ML-DSA-65",
+            "pub": public,
+            "priv": private,
+        }))
+        .unwrap();
+        let diagnostic = format!("{key:?}");
+        assert!(!diagnostic.contains(&private));
+    }
+
+    #[test]
+    fn malformed_ml_dsa_private_seed_is_refused() {
+        let public = b64_encode(include_bytes!("../tests/ml_dsa/public_ml_dsa_65.raw"));
+        for private in ["AQ".to_owned(), b64_encode([0; 64]), format!("+{}", "A".repeat(42))] {
+            assert!(
+                serde_json::from_value::<Jwk>(json!({
+                    "kty": "AKP",
+                    "alg": "ML-DSA-65",
+                    "pub": public,
+                    "priv": private,
+                }))
+                .is_err()
+            );
         }
     }
 
@@ -939,10 +1037,13 @@ mod tests {
     fn akp_jwk_roundtrip_single_alg_member() {
         // Encode -> decode round-trip must preserve the AKP parameters and emit
         // exactly one `alg` member on the wire (RFC 9964).
+        let public_key = b64_encode(include_bytes!("../tests/ml_dsa/public_ml_dsa_44.raw"));
+        let private_key = b64_encode([0x5a; 32]);
         let input = json!({
             "kty": "AKP",
             "alg": "ML-DSA-44",
-            "pub": "abc",
+            "pub": public_key,
+            "priv": private_key,
         });
 
         let jwk: Jwk = serde_json::from_value(input).expect("deserialize");
@@ -951,7 +1052,8 @@ mod tests {
         let obj = value.as_object().expect("object");
         assert_eq!(obj.get("alg").and_then(|v| v.as_str()), Some("ML-DSA-44"));
         assert_eq!(obj.get("kty").and_then(|v| v.as_str()), Some("AKP"));
-        assert_eq!(obj.get("pub").and_then(|v| v.as_str()), Some("abc"));
+        assert_eq!(obj.get("pub").and_then(|v| v.as_str()), Some(public_key.as_str()));
+        assert_eq!(obj.get("priv").and_then(|v| v.as_str()), Some(private_key.as_str()));
         // No duplicate/nested encoding of `alg`.
         assert_eq!(serde_json::to_string(&jwk).unwrap().matches("\"alg\"").count(), 1);
     }
@@ -1013,15 +1115,16 @@ mod tests {
     fn check_thumbprint_akp() {
         // RFC 9964 Section 6: the AKP thumbprint hashes the members
         // "alg", "kty", "pub" in lexicographic order.
+        let public_key = b64_encode(include_bytes!("../tests/ml_dsa/public_ml_dsa_44.raw"));
         let jwk = Jwk {
             common: CommonParameters {
                 key_algorithm: Some(KeyAlgorithm::MLDSA44),
                 ..Default::default()
             },
-            algorithm: AlgorithmParameters::AlgorithmKeyPair(AKPKeyParameters {
-                key_type: AKPKeyType::AKP,
-                priv_: None,
-                pub_: "abc".to_string(),
+            algorithm: AlgorithmParameters::AlgorithmKeyPair(AlgorithmKeyPairParameters {
+                key_type: AlgorithmKeyPairType::AlgorithmKeyPair,
+                private_key: None,
+                public_key: public_key.clone(),
             }),
         };
 
@@ -1029,7 +1132,7 @@ mod tests {
 
         // Expected digest computed over the exact canonical JSON string,
         // locking both the member ordering and the wire-format of `alg`.
-        let canonical = r#"{"alg":"ML-DSA-44","kty":"AKP","pub":"abc"}"#;
+        let canonical = format!(r#"{{"alg":"ML-DSA-44","kty":"AKP","pub":"{public_key}"}}"#);
         let expected = b64_encode(
             (CryptoProvider::get_default().key_utils.compute_digest)(
                 canonical.as_bytes(),
@@ -1139,7 +1242,7 @@ mod tests {
     #[test]
     #[wasm_bindgen_test]
     fn check_jwk_from_decoding_key_mldsa_validates_algorithm_and_size() {
-        let dec_key = DecodingKey::from_mldsa_der(&[0; ML_DSA_44_PUBLIC_KEY_LEN]);
+        let dec_key = DecodingKey::from_mldsa_raw(&[0; ML_DSA_44_PUBLIC_KEY_LEN]);
 
         assert!(Jwk::from_decoding_key(&dec_key, Some(Algorithm::MLDSA44)).is_ok());
         assert_eq!(

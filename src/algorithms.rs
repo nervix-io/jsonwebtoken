@@ -128,6 +128,15 @@ impl fmt::Display for Algorithm {
 }
 
 impl Algorithm {
+    pub(crate) const fn ml_dsa_public_key_len(self) -> Option<usize> {
+        match self {
+            Self::MLDSA44 => Some(ML_DSA_44_PUBLIC_KEY_LEN),
+            Self::MLDSA65 => Some(ML_DSA_65_PUBLIC_KEY_LEN),
+            Self::MLDSA87 => Some(ML_DSA_87_PUBLIC_KEY_LEN),
+            _ => None,
+        }
+    }
+
     /// The family of the algorithm.
     pub fn family(self) -> AlgorithmFamily {
         match self {

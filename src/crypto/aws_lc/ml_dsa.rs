@@ -7,7 +7,7 @@ use crate::errors::{ErrorKind, Result, new_error};
 use crate::{Algorithm, DecodingKey, EncodingKey};
 use aws_lc_rs::signature::{
     ML_DSA_44, ML_DSA_44_SIGNING, ML_DSA_65, ML_DSA_65_SIGNING, ML_DSA_87, ML_DSA_87_SIGNING,
-    PqdsaKeyPair, VerificationAlgorithm,
+    ParsedPublicKey, PqdsaKeyPair,
 };
 use signature::{Error, Signer, Verifier};
 
@@ -46,7 +46,7 @@ macro_rules! define_ml_dsa_signer {
 
 macro_rules! define_ml_dsa_verifier {
     ($name:ident, $alg:expr, $verification_alg:expr) => {
-        pub struct $name(DecodingKey);
+        pub struct $name(ParsedPublicKey);
 
         impl $name {
             pub(crate) fn new(decoding_key: &DecodingKey) -> Result<Self> {
@@ -54,20 +54,20 @@ macro_rules! define_ml_dsa_verifier {
                     return Err(new_error(ErrorKind::InvalidKeyFormat));
                 }
 
-                Ok(Self(decoding_key.clone()))
+                let raw = decoding_key.try_get_as_bytes()?;
+                if Some(raw.len()) != $alg.ml_dsa_public_key_len() {
+                    return Err(new_error(ErrorKind::InvalidKeyFormat));
+                }
+                Ok(Self(
+                    ParsedPublicKey::new(&$verification_alg, raw)
+                        .map_err(|_| ErrorKind::InvalidKeyFormat)?,
+                ))
             }
         }
 
         impl Verifier<Vec<u8>> for $name {
             fn verify(&self, msg: &[u8], signature: &Vec<u8>) -> std::result::Result<(), Error> {
-                $verification_alg
-                    .verify_sig(
-                        self.0.try_get_as_bytes().map_err(Error::from_source)?,
-                        msg,
-                        signature,
-                    )
-                    .map_err(Error::from_source)?;
-                Ok(())
+                self.0.verify_sig(msg, signature).map_err(Error::from_source)
             }
         }
 
@@ -99,7 +99,7 @@ mod tests {
         let key_pair = PqdsaKeyPair::generate(signing_algorithm).unwrap();
         let pkcs8 = key_pair.to_pkcs8v1().unwrap();
         let encoding_key = EncodingKey::from_mldsa_der(pkcs8.as_ref());
-        let decoding_key = DecodingKey::from_mldsa_der(key_pair.public_key().as_ref());
+        let decoding_key = DecodingKey::from_mldsa_raw(key_pair.public_key().as_ref());
 
         let msg = b"hello ml-dsa world";
         let signature = sign(msg, &encoding_key, alg).unwrap();
@@ -123,11 +123,23 @@ mod tests {
         round_trip(Algorithm::MLDSA87, &ML_DSA_87_SIGNING);
     }
 
+    #[test]
+    fn verifier_requires_the_raw_public_key_for_its_parameter_set() {
+        use aws_lc_rs::{encoding::AsDer, encoding::PublicKeyX509Der};
+
+        let key_pair = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+        let key = key_pair.public_key();
+        let spki: PublicKeyX509Der<'static> = key.as_der().unwrap();
+        assert!(MlDsa65Verifier::new(&DecodingKey::from_mldsa_raw(key.as_ref())).is_ok());
+        assert!(MlDsa65Verifier::new(&DecodingKey::from_mldsa_raw(spki.as_ref())).is_err());
+        assert!(MlDsa44Verifier::new(&DecodingKey::from_mldsa_raw(key.as_ref())).is_err());
+    }
+
     fn jwk_round_trip(alg: Algorithm, signing_algorithm: &'static PqdsaSigningAlgorithm) {
         let key_pair = PqdsaKeyPair::generate(signing_algorithm).unwrap();
         let pkcs8 = key_pair.to_pkcs8v1().unwrap();
         let encoding_key = EncodingKey::from_mldsa_der(pkcs8.as_ref());
-        let decoding_key = DecodingKey::from_mldsa_der(key_pair.public_key().as_ref());
+        let decoding_key = DecodingKey::from_mldsa_raw(key_pair.public_key().as_ref());
 
         let jwk = Jwk::from_encoding_key(&encoding_key, alg).unwrap();
         assert!(jwk.is_supported());
